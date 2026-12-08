@@ -4881,7 +4881,7 @@ static void set_wm_state( xwayland_ctx_t *ctx, Window win, uint32_t state )
 				sizeof(wmState) / sizeof(wmState[0]));
 }
 
-void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win_t* > &vecPossibleFocusWindows )
+void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > vecPossibleFocusWindows )
 {
 	xwayland_ctx_t *ctx = this;
 
@@ -4909,6 +4909,10 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 			{
 				ctx->focus.notificationWindow = w;
 			}
+
+			// Steam turns into an overlay for a toast, so keep it from losing X focus to a background app.
+			if ( w == prevFocusWindow && window_is_steam( w ) && w->xwayland().a.map_state == IsViewable )
+				vecPossibleFocusWindows.push_back( w );
 		}
 
 		// The per-ctx pick only serves untagged (legacy) mangoapps.
