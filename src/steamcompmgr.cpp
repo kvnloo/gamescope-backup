@@ -4523,6 +4523,9 @@ is_focus_priority_greater( steamcompmgr_win_t *a, steamcompmgr_win_t *b )
 	if ( win_skip_and_not_fullscreen( a ) != win_skip_and_not_fullscreen( b ) )
 		return !win_skip_and_not_fullscreen( a );
 
+	if ( a->isIconic != b->isIconic )
+		return !a->isIconic;
+
 	// Prefer normal windows over dialogs
 	// if we are an override redirect/dropdown window.
 	if ( win_maybe_a_dropdown( a ) && win_maybe_a_dropdown( b ) &&
@@ -4855,7 +4858,7 @@ found:;
 						continue;
 
 					if ( candidate != focus && candidate->xwayland().transientFor == focus->xwayland().id &&
-						!win_maybe_a_dropdown( candidate ) && !win_is_click_through( candidate ) )
+						!candidate->isIconic && !win_maybe_a_dropdown( candidate ) && !win_is_click_through( candidate ) )
 					{
 						bFoundTransient = true;
 						focus = candidate;
@@ -4995,10 +4998,11 @@ found:;
 	return vecPossibleFocusWindows;
  }
 
-static void set_wm_state( xwayland_ctx_t *ctx, Window win, uint32_t state )
+static void set_wm_state( xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t state )
 {
+	w->isIconic = ( state == ICCCM_ICONIC_STATE );
 	unsigned long wmState[] = { state, None };
-	XChangeProperty(ctx->dpy, win, ctx->atoms.WMStateAtom, ctx->atoms.WMStateAtom, 32,
+	XChangeProperty(ctx->dpy, w->xwayland().id, ctx->atoms.WMStateAtom, ctx->atoms.WMStateAtom, 32,
 				PropModeReplace, (unsigned char *)wmState,
 				sizeof(wmState) / sizeof(wmState[0]));
 }
@@ -5119,11 +5123,17 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 	{
 		if ( prevFocusWindow != ctx->focus.focusWindow )
 		{
+			if ( prevFocusWindow && prevFocusWindow->isIconic )
+			{
+				xwm_log.debugf( "Faking WM_CHANGE_STATE to ICONIC for window 0x%lx", prevFocusWindow->xwayland().id );
+				set_wm_state( ctx, prevFocusWindow, ICCCM_ICONIC_STATE );
+			}
+
 			Window id = ctx->focus.focusWindow->xwayland().id;
 
 			/* Some games (e.g. DOOM Eternal) don't react well to being put back as
 			* iconic, so never do that. Only take them out of iconic. */
-			set_wm_state( ctx, id, ICCCM_NORMAL_STATE );
+			set_wm_state( ctx, ctx->focus.focusWindow, ICCCM_NORMAL_STATE );
 
 			gpuvis_trace_printf( "determine_and_apply_focus focus %lu", id );
 
@@ -5134,6 +5144,23 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 				char *display = XDisplayString( ctx->dpy );
 				sprintf( buf,  "xwininfo -d %s -id 0x%lx; xprop -d %s -id 0x%lx; xwininfo -d %s -root -tree", display, id, display, id, display );
 				system( buf );
+			}
+		}
+		else if ( ctx->focus.focusWindow->isIconic )
+		{
+			xwm_log.debugf( "Refusing WM_CHANGE_STATE to ICONIC for sole focus window 0x%lx", ctx->focus.focusWindow->xwayland().id );
+			set_wm_state( ctx, ctx->focus.focusWindow, ICCCM_NORMAL_STATE );
+			if ( ctx->activeWindow == ctx->focus.focusWindow->xwayland().id &&
+				 !ctx->focus.focusWindow->xwayland().a.override_redirect )
+			{
+				// Wine ignores _NET_ACTIVE_WINDOW = None and skips deactivation on
+				// FocusOut while _NET_ACTIVE_WINDOW is supported. Bounce through
+				// ourWindow to force an inactive -> active edge after un-iconify.
+				Window tempWin = ctx->ourWindow;
+				XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.netActiveWindowAtom,
+								 XA_WINDOW, 32, PropModeReplace, (unsigned char *)&tempWin, 1 );
+				ctx->pendingReactivateWindow = ctx->focus.focusWindow->xwayland().id;
+				ctx->pendingReactivateTimeNs = get_time_in_nanos() + 50'000'000ull;
 			}
 		}
 	}
@@ -5232,6 +5259,8 @@ void xwayland_ctx_t::DetermineAndApplyFocus( std::vector< steamcompmgr_win_t* > 
 			XChangeProperty(ctx->dpy, ctx->root, ctx->atoms.netActiveWindowAtom,
 							XA_WINDOW, 32, PropModeReplace, (unsigned char *)&activeWindow, 1);
 			ctx->activeWindow = activeWindow;
+			ctx->pendingReactivateWindow = None;
+			ctx->pendingReactivateTimeNs = 0;
 
 			if ( keyboardFocusWindow == keyboardFocusWin->xwayland().id &&
 				 ctx->currentKeyboardFocusWindow != keyboardFocusWindow )
@@ -6445,7 +6474,7 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 
 	MakeFocusDirty();
 
-	set_wm_state( ctx, w->xwayland().id, ICCCM_NORMAL_STATE );
+	set_wm_state( ctx, w, ICCCM_NORMAL_STATE );
 }
 
 static void
@@ -6472,8 +6501,14 @@ unmap_win(xwayland_ctx_t *ctx, Window id, bool fade)
 	if ( ctx->activeWindow == id )
 		ctx->activeWindow = None;
 
+	if ( ctx->pendingReactivateWindow == id )
+	{
+		ctx->pendingReactivateWindow = None;
+		ctx->pendingReactivateTimeNs = 0;
+	}
+
 	finish_unmap_win(ctx, w);
-	set_wm_state( ctx, w->xwayland().id, ICCCM_WITHDRAWN_STATE );
+	set_wm_state( ctx, w, ICCCM_WITHDRAWN_STATE );
 }
 
 std::string
@@ -6938,6 +6973,11 @@ destroy_win(xwayland_ctx_t *ctx, Window id, bool gone, bool fade)
 		ctx->currentKeyboardFocusWindow = None;
 	if (ctx->activeWindow == id && gone)
 		ctx->activeWindow = None;
+	if (ctx->pendingReactivateWindow == id && gone)
+	{
+		ctx->pendingReactivateWindow = None;
+		ctx->pendingReactivateTimeNs = 0;
+	}
 
 	for ( auto &iter : g_VirtualConnectorFocuses )
 	{
@@ -7219,8 +7259,18 @@ handle_wm_change_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessag
 	long state = ev->data.l[0];
 
 	if (state == ICCCM_ICONIC_STATE) {
-		xwm_log.debugf("Faking WM_CHANGE_STATE to ICONIC for window 0x%lx", w->xwayland().id);
-		set_wm_state( ctx, w->xwayland().id, ICCCM_ICONIC_STATE );
+		if ( w == ctx->focus.focusWindow )
+		{
+			// Defer WM_STATE to DetermineAndApplyFocus so focus selection decides
+			// whether another window can take focus or iconic must be refused.
+			w->isIconic = true;
+			MakeFocusDirty();
+		}
+		else
+		{
+			xwm_log.debugf("Faking WM_CHANGE_STATE to ICONIC for window 0x%lx", w->xwayland().id);
+			set_wm_state( ctx, w, ICCCM_ICONIC_STATE );
+		}
 	} else {
 		xwm_log.debugf("Unhandled WM_CHANGE_STATE to %ld for window 0x%lx", state, w->xwayland().id);
 	}
@@ -7245,7 +7295,7 @@ handle_client_message(xwayland_ctx_t *ctx, XClientMessageEvent *ev)
 		else if ( ev->message_type == ctx->atoms.netActiveWindowAtom )
 		{
 			w->Raise();
-			if ( ctx->activeWindow != None )
+			if ( ctx->activeWindow != None && ctx->pendingReactivateWindow == None )
 			{
 				XChangeProperty( ctx->dpy, ctx->root, ctx->atoms.netActiveWindowAtom,
 								 XA_WINDOW, 32, PropModeReplace, (unsigned char *)&ctx->activeWindow, 1 );
@@ -11090,6 +11140,9 @@ steamcompmgr_main(int argc, char **argv)
 
 	for (;;)
 	{
+		int nPollTimeoutMs = -1;
+		uint64_t ulNowNs = 0;
+
 		{
 			gamescope_xwayland_server_t *server = NULL;
 			for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
@@ -11097,10 +11150,55 @@ steamcompmgr_main(int argc, char **argv)
 				assert(server->ctx);
 				if (server->ctx->HasQueuedEvents())
 					server->ctx->Dispatch();
+
+				if ( server->ctx->pendingReactivateWindow != None )
+				{
+					if ( ulNowNs == 0 )
+						ulNowNs = get_time_in_nanos();
+
+					if ( ulNowNs >= server->ctx->pendingReactivateTimeNs )
+					{
+						Window targetWin = server->ctx->pendingReactivateWindow;
+						server->ctx->pendingReactivateWindow = None;
+						server->ctx->pendingReactivateTimeNs = 0;
+
+						if ( server->ctx->activeWindow == targetWin )
+						{
+							XChangeProperty( server->ctx->dpy, server->ctx->root, server->ctx->atoms.netActiveWindowAtom,
+											 XA_WINDOW, 32, PropModeReplace, (unsigned char *)&targetWin, 1 );
+							send_wm_take_focus( server->ctx.get(), find_win( server->ctx.get(), targetWin, false ) );
+							XFlush( server->ctx->dpy );
+							if ( server->ctx->HasQueuedEvents() )
+							{
+								server->ctx->Dispatch();
+								ulNowNs = 0;
+							}
+						}
+					}
+
+					if ( server->ctx->pendingReactivateWindow != None )
+					{
+						if ( ulNowNs == 0 )
+							ulNowNs = get_time_in_nanos();
+						if ( ulNowNs >= server->ctx->pendingReactivateTimeNs )
+						{
+							nPollTimeoutMs = 0;
+						}
+						else
+						{
+							uint64_t ulRemainingMs = ( server->ctx->pendingReactivateTimeNs - ulNowNs + 999'999ull ) / 1'000'000ull;
+							int nRemainingMs = static_cast<int>( std::min<uint64_t>( ulRemainingMs, INT32_MAX ) );
+							if ( nRemainingMs < 1 )
+								nRemainingMs = 1;
+							if ( nPollTimeoutMs < 0 || nRemainingMs < nPollTimeoutMs )
+								nPollTimeoutMs = nRemainingMs;
+						}
+					}
+				}
 			}
 		}
 
-		g_SteamCompMgrWaiter.PollEvents();
+		g_SteamCompMgrWaiter.PollEvents( nPollTimeoutMs );
 
 		apply_wayland_selection();
 
