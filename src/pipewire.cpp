@@ -269,6 +269,13 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 	}
 }
 
+static void refill_out_buffer(struct pipewire_state *state)
+{
+	if (state->streaming && out_buffer.load() == nullptr) {
+		request_buffer(state);
+	}
+}
+
 static void dispatch_nudge(struct pipewire_state *state, int fd)
 {
 	while (true) {
@@ -315,6 +322,8 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 			destroy_buffer(buffer);
 		}
 	}
+
+	refill_out_buffer(state);
 }
 
 static void stream_handle_state_changed(void *data, enum pw_stream_state old_stream_state, enum pw_stream_state stream_state, const char *error)
@@ -595,9 +604,15 @@ static void stream_handle_remove_buffer(void *data, struct pw_buffer *pw_buffer)
 {
 	struct pipewire_buffer *buffer = (struct pipewire_buffer *) pw_buffer->user_data;
 
+	// Decide who owns the buffer before clearing buffer->buffer: once it's
+	// null, steamcompmgr may destroy a buffer it holds.
+	struct pipewire_buffer *expected = buffer;
+	bool owned = out_buffer.compare_exchange_strong(expected, nullptr) || !buffer->copying;
+
 	buffer->buffer = nullptr;
 
-	if (!buffer->copying) {
+	if (owned) {
+		buffer->copying = false;
 		destroy_buffer(buffer);
 	}
 }
@@ -654,6 +669,7 @@ static void run_pipewire(struct pipewire_state *state)
 				pwr_log.errorf("pw_loop_iterate failed");
 				break;
 			}
+			refill_out_buffer(state);
 		}
 
 		if (pollfds[EVENT_NUDGE].revents & POLLIN) {
@@ -762,11 +778,10 @@ bool pipewire_is_streaming()
 
 struct pipewire_buffer *dequeue_pipewire_buffer(void)
 {
-	struct pipewire_state *state = &pipewire_state;
-	if (state->streaming) {
-		request_buffer(state);
-	}
-	return out_buffer.exchange(nullptr);
+	// Only the PipeWire thread calls pw_stream_*; it dequeues in refill_out_buffer.
+	struct pipewire_buffer *buffer = out_buffer.exchange(nullptr);
+	nudge_pipewire();
+	return buffer;
 }
 
 void push_pipewire_buffer(struct pipewire_buffer *buffer)
